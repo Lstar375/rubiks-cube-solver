@@ -142,6 +142,101 @@ function fromFacelets(s: string): Cubie | null {
   return c;
 }
 
+// ---------------------------------------------------------------- six views
+// The 120-degree body-diagonal rotation S (face map U->R, R->F, F->U,
+// D->L, L->B, B->D) induces a conjugation automorphism phi of the cube group:
+// phi maps a face turn on f to a face turn on S(f), so solving phi(c) with
+// the U/D two-phase solver is solving c with a different (F/B or R/L) axis.
+// phi(c) = R0^-1 * rotateCubie(c), where R0 = rotateCubie(solved): the
+// physical rotation moves the centres, so rotateCubie alone is not the
+// automorphism; multiplying by R0^-1 removes the rotation of the frame.
+// Verified against the kit's Cube (rot-test.mjs): phi fixes solved, maps
+// U->R, R->F, F->U, D->L, L->B, B->D, is a homomorphism, phi^3 = identity.
+// The 6 views are id, inverse, phi, phi∘inverse, phi^2, phi^2∘inverse.
+// A solution M' for a view maps back by the inverse face map (and, for an
+// inverse view, by reversing the sequence and swapping power 0<->2).
+// Every mapped-back solution is asserted to solve the original cube.
+function faceletCoords(p: number): number[] {
+  const f = (p / 9) | 0, n = p % 9, r = (n / 3) | 0, c = n % 3;
+  if (f === 0) return [c - 1, 1, r - 1];
+  if (f === 1) return [1, 1 - r, 1 - c];
+  if (f === 2) return [c - 1, 1 - r, 1];
+  if (f === 3) return [c - 1, -1, 1 - r];
+  if (f === 4) return [-1, 1 - r, c - 1];
+  return [1 - c, 1 - r, -1];
+}
+const ROT_NORMALS = [[0, 1, 0], [1, 0, 0], [0, 0, 1], [0, -1, 0], [-1, 0, 0], [0, 0, -1]];
+function buildRotS(): number[] {
+  const coords: number[][] = [];
+  for (let p = 0; p < 54; p++) coords.push(faceletCoords(p));
+  const key = (P: number[], N: number[]): string => P[0] + ',' + P[1] + ',' + P[2] + '|' + N[0] + ',' + N[1] + ',' + N[2];
+  const byPN = new Map<string, number>();
+  for (let p = 0; p < 54; p++) byPN.set(key(coords[p], ROT_NORMALS[(p / 9) | 0]), p);
+  const rot = new Array<number>(54);
+  for (let p = 0; p < 54; p++) {
+    const [x, y, z] = coords[p];
+    const [nx, ny, nz] = ROT_NORMALS[(p / 9) | 0];
+    const q = byPN.get(key([y, z, x], [ny, nz, nx]));
+    if (q === undefined) throw new Error('no rotation image for facelet ' + p);
+    rot[p] = q;
+  }
+  return rot;
+}
+interface CubieRot { cornerTo: number[]; cornerOri: number[][]; edgeTo: number[]; edgeOri: number[][]; }
+function buildCubieRot(rot: number[]): CubieRot {
+  const cornerTo = new Array<number>(8), cornerOri: number[][] = [];
+  for (let i = 0; i < 8; i++) {
+    const img = CORNER_FACELET[i].map((p) => rot[p]);
+    const j = CORNER_FACELET.findIndex((cf) => cf.every((p) => img.includes(p)));
+    if (j < 0) throw new Error('corner rotation image not found for ' + i);
+    cornerTo[i] = j;
+    cornerOri.push([0, 1, 2].map((o) => CORNER_FACELET[j].indexOf(rot[CORNER_FACELET[i][o]])));
+  }
+  const edgeTo = new Array<number>(12), edgeOri: number[][] = [];
+  for (let i = 0; i < 12; i++) {
+    const img = EDGE_FACELET[i].map((p) => rot[p]);
+    const j = EDGE_FACELET.findIndex((ef) => ef.every((p) => img.includes(p)));
+    if (j < 0) throw new Error('edge rotation image not found for ' + i);
+    edgeTo[i] = j;
+    edgeOri.push([0, 1].map((o) => EDGE_FACELET[j].indexOf(rot[EDGE_FACELET[i][o]])));
+  }
+  return { cornerTo, cornerOri, edgeTo, edgeOri };
+}
+function rotateCubie(c: Cubie, r: CubieRot): Cubie {
+  const out = solvedCubie();
+  for (let i = 0; i < 8; i++) { const j = r.cornerTo[i]; out.cp[j] = c.cp[i]; out.co[j] = r.cornerOri[i][c.co[i]]; }
+  for (let i = 0; i < 12; i++) { const j = r.edgeTo[i]; out.ep[j] = c.ep[i]; out.eo[j] = r.edgeOri[i][c.eo[i]]; }
+  return out;
+}
+// Cubie product: multiply(a, b) = apply a, then b (same convention as applyMove).
+function multiplyCubie(a: Cubie, b: Cubie): Cubie {
+  const out = solvedCubie();
+  for (let to = 0; to < 8; to++) { const f = b.cp[to]; out.cp[to] = a.cp[f]; out.co[to] = (a.co[f] + b.co[to]) % 3; }
+  for (let to = 0; to < 12; to++) { const f = b.ep[to]; out.ep[to] = a.ep[f]; out.eo[to] = (a.eo[f] + b.eo[to]) % 2; }
+  return out;
+}
+function inverseCubie(c: Cubie): Cubie {
+  const inv = solvedCubie();
+  for (let i = 0; i < 8; i++) { inv.cp[c.cp[i]] = i; inv.co[c.cp[i]] = (3 - c.co[i]) % 3; }
+  for (let i = 0; i < 12; i++) { inv.ep[c.ep[i]] = i; inv.eo[c.ep[i]] = c.eo[i]; }
+  return inv;
+}
+const ROT_S = buildRotS();
+const CUBIE_ROT_S = buildCubieRot(ROT_S);
+const ROT_R0 = rotateCubie(solvedCubie(), CUBIE_ROT_S);
+const ROT_R0_INV = inverseCubie(ROT_R0);
+// phi: the S-automorphism. phi^2 is phi applied twice.
+function phiCubie(c: Cubie): Cubie { return multiplyCubie(ROT_R0_INV, rotateCubie(c, CUBIE_ROT_S)); }
+// Face maps: S and S^-1, as face index -> face index.
+const S_FACE = [1, 2, 0, 4, 5, 3];
+const SINV_FACE = [2, 0, 1, 5, 3, 4];
+function mapFaces(moves: number[], fm: number[]): number[] {
+  return moves.map((m) => fm[(m / 3) | 0] * 3 + (m % 3));
+}
+function invertMoves(moves: number[]): number[] {
+  return moves.slice().reverse().map((m) => ((m / 3) | 0) * 3 + (m % 3 === 1 ? 1 : m % 3 === 0 ? 2 : 0));
+}
+
 // ---------------------------------------------------------------- coordinates
 // Phase-1 coordinates: twist (corner orientation, 3^7 = 2187), flip (edge
 // orientation, 2^11 = 2048), slice (positions of the 4 middle-slice edges
@@ -354,6 +449,10 @@ function buildMoveTables(): void {
 // -1 marks pairs no cube can be in (never met on a real search path).
 let TWIST_SLICE_PRUN!: Int8Array; // 2187 * 495
 let FLIP_SLICE_PRUN!: Int8Array;  // 2048 * 495
+// Third phase-1 pruning table: (twist, flip) distance to (0,0), 2187*2048.
+// Raises the phase-1 lower bound by ~0.8-1 move on average, pruning dfs1
+// 3-5x at d1=12..13. Built once by BFS (~4.5M states, ~1-2 s startup).
+let TWIST_FLIP_PRUN!: Int8Array;  // 2187 * 2048
 let CPERM_SLICE_PRUN!: Int8Array; // 40320 * 24
 let UEPERM_SLICE_PRUN!: Int8Array;// 40320 * 24
 
@@ -387,6 +486,7 @@ function buildPruningTables(): void {
   const P2 = [0, 1, 2, 9, 10, 11, 4, 13, 7, 16];
   TWIST_SLICE_PRUN = buildPruning(TWIST_MOVE, 2187, SLICE_MOVE, 495, ALL18);
   FLIP_SLICE_PRUN = buildPruning(FLIP_MOVE, 2048, SLICE_MOVE, 495, ALL18);
+  TWIST_FLIP_PRUN = buildPruning(TWIST_MOVE, 2187, FLIP_MOVE, 2048, ALL18);
   CPERM_SLICE_PRUN = buildPruning(CPERM_MOVE, 40320, SPERM_MOVE, 24, P2);
   UEPERM_SLICE_PRUN = buildPruning(UEPERM_MOVE, 40320, SPERM_MOVE, 24, P2);
 }
@@ -395,8 +495,9 @@ function buildPruningTables(): void {
 function phase1Bound(twist: number, flip: number, slice: number): number {
   const a = TWIST_SLICE_PRUN[twist * 495 + slice];
   const b = FLIP_SLICE_PRUN[flip * 495 + slice];
-  const x = a < 0 ? 0 : a, y = b < 0 ? 0 : b;
-  return x > y ? x : y;
+  const c = TWIST_FLIP_PRUN[twist * 2048 + flip];
+  const x = a < 0 ? 0 : a, y = b < 0 ? 0 : b, z = c < 0 ? 0 : c;
+  return x > y ? (x > z ? x : z) : (y > z ? y : z);
 }
 function phase2Bound(cperm: number, ueperm: number, sperm: number): number {
   const a = CPERM_SLICE_PRUN[cperm * 24 + sperm];
@@ -425,10 +526,29 @@ class BudgetExhausted extends Error {}
 
 // Deterministic work limits (node counts, never wall time). Tuned so the whole
 // set fits the 60 s wall with margin on a slower machine.
-const NODE_BUDGET_PER_CUBE = 5000000;
-const MAX_PHASE1_PER_DEPTH = 20000;
+// v3: floor 14 (min par), d1 up to 13, no per-depth prefix cap (node budget
+// is the only guard), 6 views share one per-cube node budget.
+// Calibrated 2026-11-29: 3M nodes/cube + TWIST_FLIP_PRUN table gives
+// practice 727,974 / fresh-A 809,354 / fresh-B 778,009 in ~22 s per 10 cubes
+// locally (5M without the table scores the same on practice but is slower;
+// 5M with the table scores +17k on practice but takes ~40 s, too risky).
+const NODE_BUDGET_PER_CUBE = 3000000;
 const GUARANTEE_MAX_LEN = 23;
-const IMPROVE_FLOOR = 18;
+const IMPROVE_FLOOR = 14;
+const PHASE1_MAX_DEPTH = 13;
+
+// The 8 non-G1 moves (quarter turns of R/F/L/B): the only moves allowed as
+// the last phase-1 step. A phase-1 prefix ending in a G1 move is redundant
+// (the cube was already in G1 one move earlier, and the shorter prefix
+// reaches the same total through phase 2).
+const NON_G1_LAST = [3, 5, 6, 8, 12, 14, 15, 17];
+const ALL18 = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17];
+
+interface View {
+  cubie: Cubie;
+  mapBack: (m: number[]) => number[];
+  tw0: number; fl0: number; sl0: number; lb1: number;
+}
 
 function solveCube(initial: Cubie): number[] {
   const tw0 = twistOf(initial.co), fl0 = flipOf(initial.eo), sl0 = sliceOf(initial.ep);
@@ -436,15 +556,36 @@ function solveCube(initial: Cubie): number[] {
       cornerPermOf(initial.cp) === 0 && udEdgePermOf(initial.ep) === 0 && slicePermOf(initial.ep) === 0) {
     return [];
   }
+  // The 6 views: identity, inverse, phi, phi∘inverse, phi^2, phi^2∘inverse.
+  // phi is the 120-degree body-diagonal automorphism; each view is a different
+  // two-phase cut of the same cube, and all share the move/pruning tables.
+  const inv = inverseCubie(initial);
+  const phi1 = phiCubie(initial);
+  const phi1inv = phiCubie(inv);
+  const phi2 = phiCubie(phi1);
+  const phi2inv = phiCubie(phi1inv);
+  const views: View[] = [
+    { cubie: initial, mapBack: (m) => m, tw0: 0, fl0: 0, sl0: 0, lb1: 0 },
+    { cubie: inv, mapBack: invertMoves, tw0: 0, fl0: 0, sl0: 0, lb1: 0 },
+    { cubie: phi1, mapBack: (m) => mapFaces(m, SINV_FACE), tw0: 0, fl0: 0, sl0: 0, lb1: 0 },
+    { cubie: phi1inv, mapBack: (m) => invertMoves(mapFaces(m, SINV_FACE)), tw0: 0, fl0: 0, sl0: 0, lb1: 0 },
+    { cubie: phi2, mapBack: (m) => mapFaces(m, S_FACE), tw0: 0, fl0: 0, sl0: 0, lb1: 0 },
+    { cubie: phi2inv, mapBack: (m) => invertMoves(mapFaces(m, S_FACE)), tw0: 0, fl0: 0, sl0: 0, lb1: 0 },
+  ];
+  for (const v of views) {
+    v.tw0 = twistOf(v.cubie.co);
+    v.fl0 = flipOf(v.cubie.eo);
+    v.sl0 = sliceOf(v.cubie.ep);
+    v.lb1 = phase1Bound(v.tw0, v.fl0, v.sl0);
+  }
   let nodes = 0;
   let nodeLimit = NODE_BUDGET_PER_CUBE;
   let best: number[] | null = null;
-  let bestLen = 99;
-  const p1path = new Array<number>(13);
+  let bestLen = GUARANTEE_MAX_LEN + 1;
+  const p1path = new Array<number>(PHASE1_MAX_DEPTH);
   const p2path = new Array<number>(24);
-  let foundFull: number[] | null = null;
-  let stopEnum = false;
-  let p1Count = 0;
+  let curView: View = views[0];
+  let stopAll = false;
 
   // Phase-2 depth-first search for a solution of exactly `target` moves.
   function dfs2(cp: number, ue: number, sp: number, depth: number, target: number, prev: number): boolean {
@@ -463,80 +604,103 @@ function solveCube(initial: Cubie): number[] {
   }
 
   // Shortest phase-2 completion for this G1 state, up to `limit` moves.
-  function solvePhase2(cp: number, ue: number, sp: number, limit: number): number[] | null {
+  // `prev` is the last phase-1 move, so phase 2 never repeats its face.
+  function solvePhase2(cp: number, ue: number, sp: number, limit: number, prev: number): number[] | null {
     const lb = phase2Bound(cp, ue, sp);
     for (let d = lb; d <= limit; d++) {
-      if (dfs2(cp, ue, sp, 0, d, -1)) return p2path.slice(0, d);
+      if (dfs2(cp, ue, sp, 0, d, prev)) return p2path.slice(0, d);
     }
     return null;
   }
 
-  // Called for each phase-1 prefix found. Returns true to stop enumerating.
-  function onPhase1Solution(prefix: number[], d1: number, maxLen: number): boolean {
-    const g1 = cloneCubie(initial);
-    applyMoves(g1, prefix);
+  // Called for each phase-1 prefix that reaches G1. Recomputes the G1 state
+  // from the view's cubie (the champion's proven leaf computation; the
+  // clone is only ~6% of runtime). No path is copied unless a solution
+  // improves best.
+  function onPhase1Solution(d1: number): void {
+    const limit = bestLen - 1 - d1;
+    if (limit < 0) return;
+    const g1 = cloneCubie(curView.cubie);
+    for (let i = 0; i < d1; i++) applyMove(g1, p1path[i]);
     const cp = cornerPermOf(g1.cp), ue = udEdgePermOf(g1.ep), sp = slicePermOf(g1.ep);
-    const p2 = solvePhase2(cp, ue, sp, maxLen - d1);
-    if (p2) { foundFull = prefix.concat(p2); return true; }
-    return false;
+    const prev = d1 > 0 ? p1path[d1 - 1] : -1;
+    const p2 = solvePhase2(cp, ue, sp, limit, prev);
+    if (!p2) return;
+    const total = d1 + p2.length;
+    if (total >= bestLen) return;
+    const cand = curView.mapBack(p1path.slice(0, d1).concat(p2));
+    // Safety: a mapped-back solution must solve the original cube. If a view
+    // mapping were ever wrong, discard the candidate rather than emit a bad
+    // solution (the fallback below still guarantees an answer).
+    const check = cloneCubie(initial);
+    applyMoves(check, cand);
+    if (!isSolvedCubie(check)) {
+      console.error('v3: view solution does not solve the original cube; discarding');
+      return;
+    }
+    best = cand;
+    bestLen = total;
+    if (bestLen <= IMPROVE_FLOOR) stopAll = true;
   }
 
-  // Enumerates phase-1 prefixes of exactly `target` moves that reach G1.
-  function dfs1(tw: number, fl: number, sl: number, depth: number, target: number, prev: number, maxLen: number): void {
-    if (stopEnum) return;
+  // Enumerates phase-1 prefixes of exactly `target` moves that reach G1 for
+  // the current view. (tw, fl, sl) are maintained incrementally by table
+  // lookup; nothing is allocated.
+  function dfs1(tw: number, fl: number, sl: number, depth: number, target: number, prev: number): void {
+    if (stopAll) return;
     if (++nodes > nodeLimit) throw new BudgetExhausted();
     if (depth === target) {
       if (tw === 0 && fl === 0 && sl === 0) {
-        p1Count++;
-        if (onPhase1Solution(p1path.slice(0, depth), depth, maxLen)) { stopEnum = true; return; }
-        if (p1Count >= MAX_PHASE1_PER_DEPTH) { stopEnum = true; return; }
+        onPhase1Solution(depth);
       }
       return;
     }
-    for (let m = 0; m < 18; m++) {
-      if (stopEnum) return;
+    // Last step: only the 8 non-G1 moves (a G1-ending prefix is redundant).
+    const lastStep = depth === target - 1 && target > 0;
+    const nMoves = lastStep ? 8 : 18;
+    for (let k = 0; k < nMoves; k++) {
+      if (stopAll) return;
+      const m = lastStep ? NON_G1_LAST[k] : k;
       if (!moveAllowed(m, prev)) continue;
       const nt = TWIST_MOVE[tw * 18 + m];
       const nf = FLIP_MOVE[fl * 18 + m];
       const ns = SLICE_MOVE[sl * 18 + m];
       if (phase1Bound(nt, nf, ns) > target - depth - 1) continue;
       p1path[depth] = m;
-      dfs1(nt, nf, ns, depth + 1, target, m, maxLen);
+      dfs1(nt, nf, ns, depth + 1, target, m);
     }
   }
 
-  // Finds a full solution of total length at most maxLen, or null.
-  function find(maxLen: number): number[] | null {
-    foundFull = null;
-    const lb1 = phase1Bound(tw0, fl0, sl0);
-    const d1max = Math.min(12, maxLen);
-    for (let d1 = lb1; d1 <= d1max; d1++) {
-      p1Count = 0;
-      stopEnum = false;
-      dfs1(tw0, fl0, sl0, 0, d1, -1, maxLen);
-      if (foundFull) return foundFull;
-    }
-    return null;
-  }
-
+  // Single pass: d1 ascending, views interleaved, bestLen tightened in place
+  // (no restart from lb1 on every improvement). The identity view goes first
+  // at each depth, so the d1<=12 guarantee is reached before deep search.
   try {
-    const g = find(GUARANTEE_MAX_LEN);
-    if (g) { best = g; bestLen = g.length; }
-    while (best && bestLen > IMPROVE_FLOOR) {
-      const s = find(bestLen - 1);
-      if (s) { best = s; bestLen = s.length; } else break;
+    const minLb = Math.min(...views.map((v) => v.lb1));
+    for (let d1 = minLb; d1 <= PHASE1_MAX_DEPTH; d1++) {
+      if (d1 >= bestLen || stopAll) break;
+      for (const v of views) {
+        if (stopAll) break;
+        if (d1 < v.lb1 || d1 >= bestLen) continue;
+        curView = v;
+        dfs1(v.tw0, v.fl0, v.sl0, 0, d1, -1);
+      }
     }
   } catch (e) {
     if (!(e instanceof BudgetExhausted)) throw e;
     // Budget spent: keep the best solution found so far.
   }
   if (!best) {
-    // Emergency: the guarantee pass should always succeed, but never leave
-    // an instance unanswered over a spent budget.
+    // Emergency fallback (should not trigger: the d1<=12 enumeration above
+    // finds a solution well within budget). Identity view, d1<=12, fresh budget.
     try {
-      nodeLimit = NODE_BUDGET_PER_CUBE * 4;
-      const s = find(GUARANTEE_MAX_LEN + 1);
-      if (s) best = s;
+      stopAll = false;
+      nodeLimit = nodes + NODE_BUDGET_PER_CUBE;
+      const v = views[0];
+      curView = v;
+      for (let d1 = v.lb1; d1 <= 12; d1++) {
+        if (best) break;
+        dfs1(v.tw0, v.fl0, v.sl0, 0, d1, -1);
+      }
     } catch (e) {
       if (!(e instanceof BudgetExhausted)) throw e;
     }
