@@ -492,10 +492,18 @@ function buildPruningTables(): void {
 }
 
 // Lower bounds on the remaining phase-1 / phase-2 depth from a coordinate set.
-function phase1Bound(twist: number, flip: number, slice: number): number {
+// phase1Bound short-circuits: when a table value already exceeds `limit` it is
+// returned at once (the caller only tests `> rem`), so the 4.5 MB
+// TWIST_FLIP_PRUN is read only when the two small tables cannot prune.
+// Called without a limit (limit=100, above any real distance) it returns the
+// true max, as before.
+function phase1Bound(twist: number, flip: number, slice: number, limit = 100): number {
   const a = TWIST_SLICE_PRUN[twist * 495 + slice];
+  if (a > limit) return a;
   const b = FLIP_SLICE_PRUN[flip * 495 + slice];
+  if (b > limit) return b;
   const c = TWIST_FLIP_PRUN[twist * 2048 + flip];
+  if (c > limit) return c;
   const x = a < 0 ? 0 : a, y = b < 0 ? 0 : b, z = c < 0 ? 0 : c;
   return x > y ? (x > z ? x : z) : (y > z ? y : z);
 }
@@ -523,19 +531,31 @@ function moveAllowed(m: number, prev: number): boolean {
 }
 
 class BudgetExhausted extends Error {}
+// Thrown when the current (d1, view) pair hits its anti-starvation quota.
+// Caught at the pair's call site; the search moves on to the next view
+// instead of aborting the whole loop (unlike BudgetExhausted).
+class ViewQuotaExhausted extends Error {}
 
 // Deterministic work limits (node counts, never wall time). Tuned so the whole
 // set fits the 60 s wall with margin on a slower machine.
 // v3: floor 14 (min par), d1 up to 13, no per-depth prefix cap (node budget
 // is the only guard), 6 views share one per-cube node budget.
-// Calibrated 2026-11-29: 3M nodes/cube + TWIST_FLIP_PRUN table gives
-// practice 727,974 / fresh-A 809,354 / fresh-B 778,009 in ~22 s per 10 cubes
-// locally (5M without the table scores the same on practice but is slower;
-// 5M with the table scores +17k on practice but takes ~40 s, too risky).
-const NODE_BUDGET_PER_CUBE = 3000000;
+// Calibrated 2026-11-29 (v4): 5M nodes/cube. Stage 1's speedup (~2.1M
+// nodes/s vs v3's ~1.3M/s) makes 5M affordable: ~27 s per 10 cubes locally
+// (~54 s on a 2x-slower grading server, still inside the 60 s wall), and it
+// scores practice 745,064 / fresh-A 830,105 / fresh-B 783,596 (all above v3's
+// 727,974 / 809,354 / 778,009). 3M ties v3 on practice and fresh-B; 4M beats
+// v3 but by less (fresh-A 819,223, fresh-B 780,340).
+const NODE_BUDGET_PER_CUBE = 5000000;
 const GUARANTEE_MAX_LEN = 23;
 const IMPROVE_FLOOR = 14;
 const PHASE1_MAX_DEPTH = 13;
+// Hard cap on phase-2 depth in the main search. Early small d1 with a loose
+// bestLen used to allow limit up to 15, letting one solvePhase2 burn hundreds
+// of thousands of nodes. Total 17-18 solutions are covered by d1=9..13,
+// d2=4..9, so 10 loses (almost) nothing. The emergency fallback raises the
+// cap so it can still guarantee an answer.
+const MAX_P2_DEPTH = 10;
 
 // The 8 non-G1 moves (quarter turns of R/F/L/B): the only moves allowed as
 // the last phase-1 step. A phase-1 prefix ending in a G1 move is redundant
@@ -544,71 +564,120 @@ const PHASE1_MAX_DEPTH = 13;
 const NON_G1_LAST = [3, 5, 6, 8, 12, 14, 15, 17];
 const ALL18 = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17];
 
+// Precomputed allowed-move lists, indexed by previous face (0..5) or 6 = none.
+// Avoids the moveAllowed division/comparison on every child node.
+// MOVES_BY_PREV[f]: all 18 moves allowed after face f.
+// NON_G1_BY_PREV[f]: the 8 non-G1 moves allowed after face f (last phase-1 step).
+const MOVE_FACE = [0, 0, 0, 1, 1, 1, 2, 2, 2, 3, 3, 3, 4, 4, 4, 5, 5, 5];
+const MOVES_BY_PREV: number[][] = [];
+const NON_G1_BY_PREV: number[][] = [];
+const P2_BY_PREV: number[][] = [];
+for (let pf = 0; pf <= 6; pf++) {
+  const prev = pf === 6 ? -1 : pf * 3;
+  const all: number[] = [];
+  const ng: number[] = [];
+  const p2: number[] = [];
+  for (let m = 0; m < 18; m++) if (moveAllowed(m, prev)) all.push(m);
+  for (const m of NON_G1_LAST) if (moveAllowed(m, prev)) ng.push(m);
+  for (const m of P2_MOVES) if (moveAllowed(m, prev)) p2.push(m);
+  MOVES_BY_PREV[pf] = all;
+  NON_G1_BY_PREV[pf] = ng;
+  P2_BY_PREV[pf] = p2;
+}
+
 interface View {
   cubie: Cubie;
   mapBack: (m: number[]) => number[];
   tw0: number; fl0: number; sl0: number; lb1: number;
 }
 
-function solveCube(initial: Cubie): number[] {
-  const tw0 = twistOf(initial.co), fl0 = flipOf(initial.eo), sl0 = sliceOf(initial.ep);
-  if (tw0 === 0 && fl0 === 0 && sl0 === 0 &&
-      cornerPermOf(initial.cp) === 0 && udEdgePermOf(initial.ep) === 0 && slicePermOf(initial.ep) === 0) {
-    return [];
+// A per-cube solver. The search state (best solution, node count) lives in
+// the instance, so solveCube can retry with a fresh budget if the first run
+// is cut off before any solution is found. Each run() restarts the (d1, view)
+// loop from the beginning, but with the bestLen found so far (tighter pruning
+// makes the re-traversal cheap) and the extra budget funding genuinely new
+// exploration. All budgets are node counts, never wall time, so the result is
+// deterministic.
+class CubeSolver {
+  private initial: Cubie;
+  private views: View[];
+  private minLb: number;
+  private nodes = 0;
+  private nodeLimit = 0;
+  private viewLimit = Infinity;
+  private p2Cap = MAX_P2_DEPTH;
+  private best: number[] | null = null;
+  private bestLen = GUARANTEE_MAX_LEN + 1;
+  private stopAll = false;
+  private p1path: number[];
+  private p2path: number[];
+  private curView: View;
+
+  constructor(initial: Cubie) {
+    this.initial = initial;
+    const tw0 = twistOf(initial.co), fl0 = flipOf(initial.eo), sl0 = sliceOf(initial.ep);
+    const inv = inverseCubie(initial);
+    const phi1 = phiCubie(initial);
+    const phi1inv = phiCubie(inv);
+    const phi2 = phiCubie(phi1);
+    const phi2inv = phiCubie(phi1inv);
+    this.views = [
+      { cubie: initial, mapBack: (m) => m, tw0: 0, fl0: 0, sl0: 0, lb1: 0 },
+      { cubie: inv, mapBack: invertMoves, tw0: 0, fl0: 0, sl0: 0, lb1: 0 },
+      { cubie: phi1, mapBack: (m) => mapFaces(m, SINV_FACE), tw0: 0, fl0: 0, sl0: 0, lb1: 0 },
+      { cubie: phi1inv, mapBack: (m) => invertMoves(mapFaces(m, SINV_FACE)), tw0: 0, fl0: 0, sl0: 0, lb1: 0 },
+      { cubie: phi2, mapBack: (m) => mapFaces(m, S_FACE), tw0: 0, fl0: 0, sl0: 0, lb1: 0 },
+      { cubie: phi2inv, mapBack: (m) => invertMoves(mapFaces(m, S_FACE)), tw0: 0, fl0: 0, sl0: 0, lb1: 0 },
+    ];
+    for (const v of this.views) {
+      v.tw0 = twistOf(v.cubie.co);
+      v.fl0 = flipOf(v.cubie.eo);
+      v.sl0 = sliceOf(v.cubie.ep);
+      v.lb1 = phase1Bound(v.tw0, v.fl0, v.sl0);
+    }
+    this.minLb = Math.min(...this.views.map((v) => v.lb1));
+    this.p1path = new Array<number>(PHASE1_MAX_DEPTH);
+    this.p2path = new Array<number>(30);
+    this.curView = this.views[0];
+    // Solved cube: nothing to search.
+    if (tw0 === 0 && fl0 === 0 && sl0 === 0 &&
+        cornerPermOf(initial.cp) === 0 && udEdgePermOf(initial.ep) === 0 && slicePermOf(initial.ep) === 0) {
+      this.best = [];
+      this.bestLen = 0;
+      this.stopAll = true;
+    }
   }
-  // The 6 views: identity, inverse, phi, phi∘inverse, phi^2, phi^2∘inverse.
-  // phi is the 120-degree body-diagonal automorphism; each view is a different
-  // two-phase cut of the same cube, and all share the move/pruning tables.
-  const inv = inverseCubie(initial);
-  const phi1 = phiCubie(initial);
-  const phi1inv = phiCubie(inv);
-  const phi2 = phiCubie(phi1);
-  const phi2inv = phiCubie(phi1inv);
-  const views: View[] = [
-    { cubie: initial, mapBack: (m) => m, tw0: 0, fl0: 0, sl0: 0, lb1: 0 },
-    { cubie: inv, mapBack: invertMoves, tw0: 0, fl0: 0, sl0: 0, lb1: 0 },
-    { cubie: phi1, mapBack: (m) => mapFaces(m, SINV_FACE), tw0: 0, fl0: 0, sl0: 0, lb1: 0 },
-    { cubie: phi1inv, mapBack: (m) => invertMoves(mapFaces(m, SINV_FACE)), tw0: 0, fl0: 0, sl0: 0, lb1: 0 },
-    { cubie: phi2, mapBack: (m) => mapFaces(m, S_FACE), tw0: 0, fl0: 0, sl0: 0, lb1: 0 },
-    { cubie: phi2inv, mapBack: (m) => invertMoves(mapFaces(m, S_FACE)), tw0: 0, fl0: 0, sl0: 0, lb1: 0 },
-  ];
-  for (const v of views) {
-    v.tw0 = twistOf(v.cubie.co);
-    v.fl0 = flipOf(v.cubie.eo);
-    v.sl0 = sliceOf(v.cubie.ep);
-    v.lb1 = phase1Bound(v.tw0, v.fl0, v.sl0);
-  }
-  let nodes = 0;
-  let nodeLimit = NODE_BUDGET_PER_CUBE;
-  let best: number[] | null = null;
-  let bestLen = GUARANTEE_MAX_LEN + 1;
-  const p1path = new Array<number>(PHASE1_MAX_DEPTH);
-  const p2path = new Array<number>(24);
-  let curView: View = views[0];
-  let stopAll = false;
+
+  get bestMoves(): number[] { return this.best ?? []; }
+  get bestLength(): number { return this.bestLen; }
+  get nodesUsed(): number { return this.nodes; }
+  get isDone(): boolean { return this.stopAll; }
 
   // Phase-2 depth-first search for a solution of exactly `target` moves.
-  function dfs2(cp: number, ue: number, sp: number, depth: number, target: number, prev: number): boolean {
-    if (++nodes > nodeLimit) throw new BudgetExhausted();
+  // prevFace is the previous move's face (0..5) or 6 = none.
+  private dfs2(cp: number, ue: number, sp: number, depth: number, target: number, prevFace: number): boolean {
+    if (++this.nodes > this.nodeLimit) throw new BudgetExhausted();
+    if (this.nodes > this.viewLimit) throw new ViewQuotaExhausted();
     if (depth === target) return cp === 0 && ue === 0 && sp === 0;
-    for (const m of P2_MOVES) {
-      if (!moveAllowed(m, prev)) continue;
-      const nc = CPERM_MOVE[cp * 18 + m];
-      const nu = UEPERM_MOVE[ue * 18 + m];
-      const ns = SPERM_MOVE[sp * 18 + m];
-      if (phase2Bound(nc, nu, ns) > target - depth - 1) continue;
-      p2path[depth] = m;
-      if (dfs2(nc, nu, ns, depth + 1, target, m)) return true;
+    const cp18 = cp * 18, ue18 = ue * 18, sp18 = sp * 18;
+    const rem = target - depth - 1;
+    for (const m of P2_BY_PREV[prevFace]) {
+      const nc = CPERM_MOVE[cp18 + m];
+      const nu = UEPERM_MOVE[ue18 + m];
+      const ns = SPERM_MOVE[sp18 + m];
+      if (phase2Bound(nc, nu, ns) > rem) continue;
+      this.p2path[depth] = m;
+      if (this.dfs2(nc, nu, ns, depth + 1, target, MOVE_FACE[m])) return true;
     }
     return false;
   }
 
   // Shortest phase-2 completion for this G1 state, up to `limit` moves.
-  // `prev` is the last phase-1 move, so phase 2 never repeats its face.
-  function solvePhase2(cp: number, ue: number, sp: number, limit: number, prev: number): number[] | null {
+  // `prevFace` is the last phase-1 move's face, so phase 2 never repeats it.
+  private solvePhase2(cp: number, ue: number, sp: number, limit: number, prevFace: number): number[] | null {
     const lb = phase2Bound(cp, ue, sp);
     for (let d = lb; d <= limit; d++) {
-      if (dfs2(cp, ue, sp, 0, d, prev)) return p2path.slice(0, d);
+      if (this.dfs2(cp, ue, sp, 0, d, prevFace)) return this.p2path.slice(0, d);
     }
     return null;
   }
@@ -617,107 +686,181 @@ function solveCube(initial: Cubie): number[] {
   // from the view's cubie (the champion's proven leaf computation; the
   // clone is only ~6% of runtime). No path is copied unless a solution
   // improves best.
-  function onPhase1Solution(d1: number): void {
-    const limit = bestLen - 1 - d1;
+  private onPhase1Solution(d1: number): void {
+    // MAX_P2_DEPTH caps the phase-2 depth in the main search (see above).
+    // The emergency fallback raises p2Cap so it can still guarantee an answer.
+    const limit = Math.min(this.bestLen - 1 - d1, this.p2Cap);
     if (limit < 0) return;
-    const g1 = cloneCubie(curView.cubie);
-    for (let i = 0; i < d1; i++) applyMove(g1, p1path[i]);
+    const g1 = cloneCubie(this.curView.cubie);
+    for (let i = 0; i < d1; i++) applyMove(g1, this.p1path[i]);
     const cp = cornerPermOf(g1.cp), ue = udEdgePermOf(g1.ep), sp = slicePermOf(g1.ep);
-    const prev = d1 > 0 ? p1path[d1 - 1] : -1;
-    const p2 = solvePhase2(cp, ue, sp, limit, prev);
+    const prevFace = d1 > 0 ? MOVE_FACE[this.p1path[d1 - 1]] : 6;
+    const p2 = this.solvePhase2(cp, ue, sp, limit, prevFace);
     if (!p2) return;
     const total = d1 + p2.length;
-    if (total >= bestLen) return;
-    const cand = curView.mapBack(p1path.slice(0, d1).concat(p2));
+    if (total >= this.bestLen) return;
+    const cand = this.curView.mapBack(this.p1path.slice(0, d1).concat(p2));
     // Safety: a mapped-back solution must solve the original cube. If a view
     // mapping were ever wrong, discard the candidate rather than emit a bad
     // solution (the fallback below still guarantees an answer).
-    const check = cloneCubie(initial);
+    const check = cloneCubie(this.initial);
     applyMoves(check, cand);
     if (!isSolvedCubie(check)) {
-      console.error('v3: view solution does not solve the original cube; discarding');
+      console.error('v4: view solution does not solve the original cube; discarding');
       return;
     }
-    best = cand;
-    bestLen = total;
-    if (bestLen <= IMPROVE_FLOOR) stopAll = true;
+    this.best = cand;
+    this.bestLen = total;
+    if (this.bestLen <= IMPROVE_FLOOR) this.stopAll = true;
   }
 
   // Enumerates phase-1 prefixes of exactly `target` moves that reach G1 for
   // the current view. (tw, fl, sl) are maintained incrementally by table
-  // lookup; nothing is allocated.
-  function dfs1(tw: number, fl: number, sl: number, depth: number, target: number, prev: number): void {
-    if (stopAll) return;
-    if (++nodes > nodeLimit) throw new BudgetExhausted();
+  // lookup; nothing is allocated. prevFace is the previous move's face
+  // (0..5) or 6 = none.
+  private dfs1(tw: number, fl: number, sl: number, depth: number, target: number, prevFace: number): void {
+    if (this.stopAll) return;
+    if (++this.nodes > this.nodeLimit) throw new BudgetExhausted();
+    if (this.nodes > this.viewLimit) throw new ViewQuotaExhausted();
     if (depth === target) {
       if (tw === 0 && fl === 0 && sl === 0) {
-        onPhase1Solution(depth);
+        this.onPhase1Solution(depth);
       }
       return;
     }
-    // Last step: only the 8 non-G1 moves (a G1-ending prefix is redundant).
-    const lastStep = depth === target - 1 && target > 0;
-    const nMoves = lastStep ? 8 : 18;
-    for (let k = 0; k < nMoves; k++) {
-      if (stopAll) return;
-      const m = lastStep ? NON_G1_LAST[k] : k;
-      if (!moveAllowed(m, prev)) continue;
-      const nt = TWIST_MOVE[tw * 18 + m];
-      const nf = FLIP_MOVE[fl * 18 + m];
-      const ns = SLICE_MOVE[sl * 18 + m];
-      if (phase1Bound(nt, nf, ns) > target - depth - 1) continue;
-      p1path[depth] = m;
-      dfs1(nt, nf, ns, depth + 1, target, m);
+    const rem = target - depth - 1;
+    const tw18 = tw * 18, fl18 = fl * 18, sl18 = sl * 18;
+    if (rem === 0) {
+      // Last step: only the 8 non-G1 moves, and the child must be exactly in
+      // G1 — compare coordinates to 0 instead of reading pruning tables.
+      for (const m of NON_G1_BY_PREV[prevFace]) {
+        if (this.stopAll) return;
+        if (TWIST_MOVE[tw18 + m] !== 0) continue;
+        if (SLICE_MOVE[sl18 + m] !== 0) continue;
+        if (FLIP_MOVE[fl18 + m] !== 0) continue;
+        this.p1path[depth] = m;
+        this.onPhase1Solution(target);
+      }
+      return;
+    }
+    for (const m of MOVES_BY_PREV[prevFace]) {
+      if (this.stopAll) return;
+      const nt = TWIST_MOVE[tw18 + m];
+      const nf = FLIP_MOVE[fl18 + m];
+      const ns = SLICE_MOVE[sl18 + m];
+      // Short-circuit bound: the 4.5 MB TWIST_FLIP_PRUN is read only when the
+      // two small tables cannot already prune this child.
+      if (phase1Bound(nt, nf, ns, rem) > rem) continue;
+      this.p1path[depth] = m;
+      this.dfs1(nt, nf, ns, depth + 1, target, MOVE_FACE[m]);
     }
   }
 
-  // Single pass: d1 ascending, views interleaved, bestLen tightened in place
-  // (no restart from lb1 on every improvement). The identity view goes first
-  // at each depth, so the d1<=12 guarantee is reached before deep search.
-  try {
-    const minLb = Math.min(...views.map((v) => v.lb1));
-    for (let d1 = minLb; d1 <= PHASE1_MAX_DEPTH; d1++) {
-      if (d1 >= bestLen || stopAll) break;
-      for (const v of views) {
-        if (stopAll) break;
-        if (d1 < v.lb1 || d1 >= bestLen) continue;
-        curView = v;
-        dfs1(v.tw0, v.fl0, v.sl0, 0, d1, -1);
+  // Run the search until the absolute node count `nodeLimit` is reached, or
+  // the (d1, view) loop completes, or a <=14-move solution stops it early.
+  // Each call restarts the loop from d1=minLb, but with the bestLen found so
+  // far (tighter pruning makes the re-traversal cheap) and the extra budget
+  // funding genuinely new exploration. Deterministic: everything depends only
+  // on node counts and the fixed loop order.
+  run(nodeLimit: number): void {
+    if (this.stopAll) return;
+    this.nodeLimit = nodeLimit;
+    // Single pass: d1 ascending, views interleaved, bestLen tightened in
+    // place. The identity view goes first at each depth, so the d1<=12
+    // guarantee is reached before deep search. Each (d1, view) pair runs in
+    // its own try/catch: a view that spends the whole cube budget no longer
+    // starves the other views at this d1 or deeper d1. At d1>=12 each view
+    // also gets a geometric node quota (at most half the remaining budget).
+    outer: for (let d1 = this.minLb; d1 <= PHASE1_MAX_DEPTH; d1++) {
+      if (d1 >= this.bestLen || this.stopAll) break;
+      for (let vi = 0; vi < this.views.length; vi++) {
+        if (this.stopAll) break;
+        const v = this.views[vi];
+        if (d1 < v.lb1 || d1 >= this.bestLen) continue;
+        this.curView = v;
+        this.viewLimit = Infinity;
+        if (d1 >= 12) {
+          // Anti-starvation quota (geometric): each view may spend at most
+          // half the remaining cube budget. The first view can still search
+          // deep, but it cannot eat the whole budget before the other views
+          // run at d1=12/13.
+          const quota = Math.floor((this.nodeLimit - this.nodes) / 2);
+          this.viewLimit = this.nodes + Math.max(quota, 0);
+        }
+        try {
+          this.dfs1(v.tw0, v.fl0, v.sl0, 0, d1, 6);
+        } catch (e) {
+          if (e instanceof ViewQuotaExhausted) {
+            // This view's share is spent; move on to the next view.
+            continue;
+          }
+          if (e instanceof BudgetExhausted) {
+            // Cube budget spent: no later pair can run either.
+            break outer;
+          }
+          throw e;
+        }
       }
     }
-  } catch (e) {
-    if (!(e instanceof BudgetExhausted)) throw e;
-    // Budget spent: keep the best solution found so far.
-  }
-  if (!best) {
-    // Emergency fallback (should not trigger: the d1<=12 enumeration above
-    // finds a solution well within budget). Identity view, d1<=12, fresh budget.
-    try {
-      stopAll = false;
-      nodeLimit = nodes + NODE_BUDGET_PER_CUBE;
-      const v = views[0];
-      curView = v;
-      for (let d1 = v.lb1; d1 <= 12; d1++) {
-        if (best) break;
-        dfs1(v.tw0, v.fl0, v.sl0, 0, d1, -1);
+    this.viewLimit = Infinity;
+    if (!this.best) {
+      // Emergency fallback (should not trigger: the d1<=12 enumeration above
+      // finds a solution well within budget). Identity view, d1<=12. Relax
+      // bestLen to 30 and lift the phase-2 depth cap so it can guarantee an
+      // answer instead of returning []. Runs within the current nodeLimit.
+      try {
+        this.stopAll = false;
+        this.bestLen = 30;
+        this.p2Cap = 18;
+        const v = this.views[0];
+        this.curView = v;
+        for (let d1 = v.lb1; d1 <= 12; d1++) {
+          if (this.best) break;
+          this.dfs1(v.tw0, v.fl0, v.sl0, 0, d1, 6);
+        }
+      } catch (e) {
+        if (!(e instanceof BudgetExhausted)) throw e;
       }
-    } catch (e) {
-      if (!(e instanceof BudgetExhausted)) throw e;
     }
   }
-  return best ?? [];
+}
+
+// Single-cube entry (used by exp-run.mjs and by one-off solves). Runs the
+// solver to completion with the standard per-cube node budget; if the budget
+// is hit before any solution is found, it gets one more budget of the same
+// size (the fallback inside run() then has room to guarantee an answer).
+function solveCube(initial: Cubie): number[] {
+  const solver = new CubeSolver(initial);
+  solver.run(NODE_BUDGET_PER_CUBE);
+  if (solver.bestMoves.length === 0 && solver.bestLength > 0 && !solver.isDone) {
+    solver.run(solver.nodesUsed + NODE_BUDGET_PER_CUBE);
+  }
+  return solver.bestMoves;
 }
 
 // ---------------------------------------------------------------- entry point
+// Dropped levers (kept as a record so nobody re-tries them blind):
+// - Stage 2 cross-cube two-stage budget: the restart approach wastes the Pass
+//   2 budget re-traversing Pass 1's search, so Pass 2 gave no improvement over
+//   Stage 1 (75% Pass 1 tied v3 exactly on practice and fresh-A; 40% Pass 1
+//   regressed practice by 2,493).
+// - Stage 3 three-axis cross-pruning: invalid. The other axes' UD-coordinate
+//   phase1Bound bounds reaching G1(UD), but the mapped prefix must reach
+//   phi(G1) (a different subgroup), so it prunes valid solutions. Regression
+//   on 60 cubes: avg 20.77 moves (v3: 17.17), many fallback solutions.
+// The lever that actually beats v3 is the larger node budget (5M/cube, up
+// from 3M), afforded by Stage 1's speedup (~2.1M nodes/s vs ~1.3M/s).
+// main() is the plain per-cube solve.
 function main(): void {
   buildMoveTables();
   buildPruningTables();
   const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
   const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
-  for (const id of readdirSync(I).sort()) {
+  const ids = readdirSync(I).sort();
+  for (const id of ids) {
     const facelets = readFileSync(join(I, id, 'cube.txt'), 'utf8').trim();
     const cube = fromFacelets(facelets);
-    const moves = cube ? solveCube(cube) : [];
+    const moves = solveCube(cube ?? solvedCubie());
     mkdirSync(join(O, id), { recursive: true });
     writeFileSync(join(O, id, 'solution.txt'), moves.map(moveName).join(' ') + '\n');
   }
